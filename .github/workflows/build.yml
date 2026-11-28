@@ -1,0 +1,205 @@
+name: Build Relaxin TIPA
+
+# 目标仓库：https://github.com/srl06/Relaxin
+# 用法：把本文件放到你自己 fork/复制的仓库的 .github/workflows/build.yml，
+#       然后 Actions → Build Relaxin TIPA → Run workflow。
+#
+# 为什么不能直接在 srl06/Relaxin 上跑：
+#   1. 那个仓库里没有 .github 目录（整份文件清单里 .gitattributes 和 .gitignore
+#      之间是空的），所以它连 workflow 都没有；
+#   2. 它是「公开审计快照」，作者明说不接受 PR，也不会再更新。
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: relaxin-tipa-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # 工程的 project.pbxproj 是 Xcode 16 的 objectVersion 77 格式，
+    # macos-14 自带的 Xcode 15 会直接报 "Unable to read project 'Relaxin.xcodeproj'"。
+    runs-on: macos-15
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Select newest Xcode
+        run: |
+          set -euo pipefail
+          echo "===== Installed Xcodes ====="
+          ls -d /Applications/Xcode*.app
+          NEWEST_XCODE="$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)"
+          echo "Using ${NEWEST_XCODE}"
+          sudo xcode-select -s "${NEWEST_XCODE}/Contents/Developer"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          # 对应仓库里的 _check-tipa-tools / _check-xcode-tools / build-basebin-resources.sh：
+          #   ldid        package-tipa.sh 里做 ad-hoc 无沙盒签名，缺了就 exit 69
+          #   zstd        prepare-bootstrap.sh 解 bootstrap_1900.tar.zst
+          #   gnu-tar     BaseBin Makefile 里 TAR := gtar（GNU tar 语义：--sort/--mtime/--transform）
+          #   dpkg        dpkg-deb 打 libroot / libkrw / basebin-link 三个 deb 并校验字段
+          #   ripgrep     _check-xcode-tools 要求 rg
+          #   jq / yq     日志与清单处理
+          #   make        brew 的 GNU Make 4.x（macOS 自带只有 3.81），脚本优先用 gmake
+          #   xcbeautify  run-xcodebuild.sh 检测到它会美化输出
+          brew install ldid zstd gnu-tar dpkg ripgrep jq yq make xcbeautify
+          echo "$(brew --prefix)/opt/make/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: Ensure trustcache tool
+        run: |
+          set -euo pipefail
+          # Vendor/Dopamine/BaseBin/Makefile 里是：
+          #   trustcache create -u 00000000-0000-0000-0000-000000000000 .build/basebin.tc .build
+          # build-basebin-resources.sh 又用 `trustcache info <file>` 校验条目数（期望 28），
+          # 并且开工前 check-tools.sh 会先要求 trustcache 在 PATH 里，缺了直接 exit 69。
+          #
+          # 它不在 homebrew-core（formulae.brew.sh 没有这个 formula），仓库也没有自带，
+          # 所以这里逐级尝试；全部失败时不中断整个 job，让编译日志照常产出。
+          if command -v trustcache >/dev/null 2>&1; then
+            echo "trustcache 已存在：$(command -v trustcache)"
+            trustcache 2>&1 | head -n 5 || true
+            exit 0
+          fi
+
+          echo "::group::尝试 brew 安装"
+          brew install trustcache || echo "brew 里没有 trustcache（预期）"
+          echo "::endgroup::"
+
+          if command -v trustcache >/dev/null 2>&1; then
+            echo "trustcache 安装成功：$(command -v trustcache)"
+            exit 0
+          fi
+
+          {
+            echo "### ⚠️ trustcache 缺失"
+            echo ""
+            echo "BaseBin 资源生成（basebin.tc）需要 trustcache 工具，它不在 homebrew-core，仓库也没自带。"
+            echo "预期失败点：\`build-basebin-resources.sh\` 的 check-tools 阶段，退出码 69："
+            echo ""
+            echo '```'
+            echo 'error: trustcache: command not found in PATH'
+            echo '```'
+            echo ""
+            echo "如果确实卡在这里，把 build-log 产物发出来，我按日志补这一步的获取方式。"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning title=trustcache missing::BaseBin 资源生成阶段预计会失败，见 job summary"
+
+      - name: Prepare scripts
+        run: |
+          set -euo pipefail
+          # 仓库里 .sh 的可执行位不完整，而 Makefile 是直接当命令调用的
+          find . -name "*.sh" -exec chmod +x {} \;
+          chmod +x DevKit/Helpers/*.sh DevKit/Packaging/*.sh DevKit/Packaging/RelaxinLite/*.sh || true
+
+      - name: Show toolchain versions
+        run: |
+          {
+            echo "===== Toolchain ====="
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-version
+            swift --version || true
+            clang --version | head -n 2
+            make --version | head -n 1
+            gmake --version | head -n 1 || true
+            gtar --version | head -n 1
+            dpkg-deb --version | head -n 1
+            ldid 2>&1 | head -n 2
+            rg --version | head -n 1
+            command -v trustcache || echo "trustcache: MISSING"
+            echo "===== Version.xcconfig ====="
+            cat Configuration/Version.xcconfig
+          } | tee toolchain.txt
+
+      - name: Build TIPA
+        id: tipa
+        env:
+          # run-xcodebuild.sh 把 xcodebuild 输出重放到 stdout，这里 tee 成 build.log 便于上传
+          XCBUILD_LABEL: relaxin-tipa
+        run: |
+          set -o pipefail
+          # 这一步就是 `make tipa`：
+          #   tipa → _check-tipa-tools(ldid) → build-ios → package-tipa.sh
+          # build-ios 编译期会跑 Stage Generated Resources，
+          # 它调 build-basebin-resources.sh：下载 RootHide bootstrap、用 GNU make 编 Dopamine
+          # BaseBin、打三个 deb、生成并校验 trustcache。
+          # 最后 package-tipa.sh 用 ldid -S<Relaxin.tipa.entitlements> -Cadhoc 重签主二进制，
+          # 打成 Payload/Relaxin.app 的 zip，改名 .tipa。
+          make tipa 2>&1 | tee build.log
+
+      - name: Collect artifacts
+        if: always()
+        run: |
+          set -euo pipefail
+          echo "===== build/Artifacts ====="
+          ls -laR build/Artifacts 2>/dev/null || echo "(no build/Artifacts)"
+          find . -type f \( -name "*.tipa" -o -name "*.ipa" -o -name "*.deb" \) -print
+          if ls build/Artifacts/*.tipa >/dev/null 2>&1; then
+            shasum -a 256 build/Artifacts/*.tipa | tee tipa-sha256.txt
+            {
+              echo "### ✅ TIPA 构建成功"
+              echo ""
+              echo '```'
+              cat tipa-sha256.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload TIPA
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Relaxin-TIPA
+          path: |
+            build/Artifacts/*.tipa
+            build/Artifacts/*.ipa
+            tipa-sha256.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          # 失败时只需要这个：完整 xcodebuild 输出 + 工具链版本
+          name: build-log
+          path: |
+            build.log
+            toolchain.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+      # Release 资源是公开直链，iPhone 上 Safari 直接下载，再交给 TrollStore 安装。
+      - name: Publish TIPA release
+        if: success() && steps.tipa.outcome == 'success'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: tipa-latest
+          name: Relaxin TIPA (自动构建)
+          body: |
+            由 GitHub Actions 自动构建的 **无沙盒 ad-hoc 签名 TIPA**。
+
+            - 仅适用于 **iOS / iPadOS 16.5.1–17.3.1** 的 RootHide 架构设备
+            - 安装方式：**TrollStore**（不能走 App Store / TestFlight，也不能用普通自签工具侧载）
+            - 构建来源：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            - 源码：https://github.com/srl06/Relaxin （MIT）
+          files: |
+            build/Artifacts/*.tipa
+            tipa-sha256.txt
+          prerelease: true
+          fail_on_unmatched_files: false
